@@ -1068,7 +1068,54 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let column = &self.columns[column_idx];
 
         let tile_idx = column.position(window).unwrap();
-        self.remove_tile_by_idx(column_idx, tile_idx, transaction, None)
+        let removed = self.remove_tile_by_idx(column_idx, tile_idx, transaction, None);
+
+        self.try_fill_view();
+
+        removed
+    }
+
+    /// Scrolls the view to remove empty space at its edges after a removal.
+    ///
+    /// When a column is removed, the remaining columns shift into its place, which can leave empty
+    /// space at the left or right edge of the view while there are columns out of view on the
+    /// other side. This scrolls the view so that it shows as much content as possible, while
+    /// keeping the active column in view.
+    fn try_fill_view(&mut self) {
+        if self.columns.is_empty()
+            || self.is_centering_focused_column()
+            || self.view_offset.is_gesture()
+        {
+            return;
+        }
+
+        let col = &self.columns[self.active_column_idx];
+        let mode = col.sizing_mode();
+        if !mode.is_normal() {
+            return;
+        }
+
+        let gaps = self.options.layout.gaps;
+        let area = self.working_area;
+        let total_width = self.column_x(self.columns.len()) - gaps;
+
+        // If everything fits, leave the view as is.
+        if total_width + gaps * 2. <= area.size.w {
+            return;
+        }
+
+        let cur_x = self.target_view_pos() + area.loc.x;
+        let new_x = cur_x.clamp(-gaps, total_width + gaps - area.size.w);
+        if new_x == cur_x {
+            return;
+        }
+
+        // Make sure the active column remains in view.
+        let col_x = self.column_x(self.active_column_idx);
+        let new_view_offset =
+            self.compute_new_view_offset_fit(Some(new_x - area.loc.x), col_x, col.width(), mode);
+
+        self.animate_view_offset(self.active_column_idx, new_view_offset);
     }
 
     pub fn remove_tile_by_idx(
@@ -1186,7 +1233,11 @@ impl<W: LayoutElement> ScrollingSpace<W> {
             return None;
         }
 
-        Some(self.remove_column_by_idx(self.active_column_idx, None))
+        let column = self.remove_column_by_idx(self.active_column_idx, None);
+
+        self.try_fill_view();
+
+        Some(column)
     }
 
     pub fn remove_column_by_idx(

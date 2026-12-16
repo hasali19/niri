@@ -5071,3 +5071,41 @@ proptest! {
         check_ops_with_options(options, ops);
     }
 }
+
+#[test]
+fn closing_window_scrolls_to_fill_view() {
+    let ops = [
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::SetColumnWidth(SizeChange::SetProportion(100.)),
+        Op::Communicate(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
+        Op::Communicate(2),
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::SetColumnWidth(SizeChange::SetProportion(50.)),
+        Op::Communicate(3),
+        // Make sure the view is showing the last two columns.
+        Op::FocusColumnLeft,
+        Op::FocusColumnRight,
+        Op::FocusColumnLeft,
+        Op::CompleteAnimations,
+    ];
+
+    let mut layout = check_ops(ops);
+
+    // The view is showing the last two columns: 1248 + 16 gap + 616 + 16 gap + 616.
+    assert_snapshot!(layout.active_workspace().unwrap().scrolling().view_pos(), @"1248");
+
+    check_ops_on_layout(&mut layout, [Op::CloseWindow(2), Op::CompleteAnimations]);
+
+    // The view scrolled left to show the last column and a part of the first one, rather than
+    // leaving empty space on the right.
+    assert_snapshot!(layout.active_workspace().unwrap().scrolling().view_pos(), @"616");
+}
