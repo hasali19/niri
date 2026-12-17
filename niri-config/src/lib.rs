@@ -2314,6 +2314,7 @@ mod tests {
                     open_floating: Some(
                         false,
                     ),
+                    open_pinned: None,
                     open_focused: Some(
                         true,
                     ),

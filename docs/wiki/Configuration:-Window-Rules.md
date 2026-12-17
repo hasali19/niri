@@ -47,6 +47,7 @@ window-rule {
     open-maximized-to-edges true
     open-fullscreen true
     open-floating true
+    open-pinned true
     open-focused false
 
     // Properties that apply continuously.
@@ -515,6 +516,23 @@ You can also set this to `false` to *prevent* a window from opening in the float
 // Open all windows in the tiling layout, overriding any auto-floating logic.
 window-rule {
     open-floating false
+}
+```
+
+#### `open-pinned`
+
+<sup>Since: next release</sup>
+
+Make the window open pinned.
+Pinned windows float above all workspaces, fullscreen windows and the overview, and stay in place when you switch workspaces.
+See the [Floating Windows](./Floating-Windows.md#pinned-windows) page for details.
+
+```kdl
+// Keep the Firefox picture-in-picture window on top of everything.
+window-rule {
+    match app-id="firefox$" title="^Picture-in-Picture$"
+
+    open-pinned true
 }
 ```
 

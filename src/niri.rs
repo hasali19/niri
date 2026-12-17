@@ -155,6 +155,7 @@ use crate::input::{
 use crate::ipc::server::IpcServer;
 use crate::layer::mapped::LayerSurfaceRenderElement;
 use crate::layer::MappedLayer;
+use crate::layout::floating::FloatingSpaceRenderElement;
 use crate::layout::tile::TileRenderElement;
 use crate::layout::workspace::{Workspace, WorkspaceId};
 use crate::layout::{
@@ -1455,6 +1456,12 @@ impl State {
                 }
 
                 surface = surface.or_else(|| focus_on_layer(Layer::Overlay));
+
+                // Focused pinned windows are above the top layer and the overview.
+                if mon.pinned_is_active() {
+                    surface = surface.or_else(layout_focus);
+                }
+
                 surface = surface.or_else(|| focus_on_layer(Layer::Top));
 
                 if is_overview_open {
@@ -3619,6 +3626,15 @@ impl Niri {
             return true;
         }
 
+        // Pinned windows are above everything except the overlay layer.
+        if self
+            .layout
+            .pinned_window_under(output, pos_within_output)
+            .is_some()
+        {
+            return false;
+        }
+
         let mon = self.layout.monitor_for_output(output).unwrap();
         if mon.render_above_top_layer() {
             return false;
@@ -3647,6 +3663,11 @@ impl Niri {
         let Some(mon) = self.layout.monitor_for_output(output) else {
             return false;
         };
+
+        // Pinned windows are above everything in the layout.
+        if mon.pinned_window_under(pos_within_output).is_some() {
+            return false;
+        }
 
         // A fullscreen window above top layer covers bottom and background popups.
         if mon.render_above_top_layer() {
@@ -3706,6 +3727,15 @@ impl Niri {
         }
 
         if self.is_layout_obscured_under(output, pos_within_output) {
+            return None;
+        }
+
+        // Pinned windows cover the workspaces.
+        if self
+            .layout
+            .pinned_window_under(output, pos_within_output)
+            .is_some()
+        {
             return None;
         }
 
@@ -3958,11 +3988,19 @@ impl Niri {
                 .window_under(output, pos_within_output)
                 .map(mapped_hit_data)
         };
+        let pinned_window_under = || {
+            self.layout
+                .pinned_window_under(output, pos_within_output)
+                .map(mapped_hit_data)
+        };
 
         let mon = self.layout.monitor_for_output(output).unwrap();
 
         let mut under =
             layer_popup_under(Layer::Overlay).or_else(|| layer_toplevel_under(Layer::Overlay));
+
+        // Pinned windows are above everything except the overlay layer.
+        under = under.or_else(pinned_window_under);
 
         let is_overview_open = self.layout.is_overview_open();
 
@@ -5053,6 +5091,10 @@ impl Niri {
         // The overlay layer elements go next.
         push_popups_from_layer!(Layer::Overlay);
         push_normal_from_layer!(Layer::Overlay);
+
+        // Then the pinned windows, above everything else in the layout, including fullscreen
+        // windows and the overview.
+        mon.render_pinned(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
@@ -8070,6 +8112,7 @@ niri_render_elements! {
     OutputRenderElements<R> => {
         Monitor = MonitorRenderElement<R>,
         RescaledTile = RescaleRenderElement<TileRenderElement<R>>,
+        Pinned = FloatingSpaceRenderElement<R>,
         LayerSurface = LayerSurfaceRenderElement<R>,
         RelocatedLayerSurface = CropRenderElement<RelocateRenderElement<RescaleRenderElement<
             LayerSurfaceRenderElement<R>

@@ -53,6 +53,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
 use tile::{Tile, TileRenderElement};
 use workspace::{WorkspaceAddWindowTarget, WorkspaceId};
 
+use self::floating::FloatingSpace;
 pub use self::monitor::MonitorRenderElement;
 use self::monitor::{Monitor, WorkspaceSwitch};
 use self::workspace::{OutputId, Workspace};
@@ -339,6 +340,17 @@ pub trait LayoutElement {
     fn on_commit(&mut self, serial: Serial);
 }
 
+/// Interactive move of a pinned window.
+#[derive(Debug)]
+struct PinnedMove<W: LayoutElement> {
+    /// Id of the window being moved.
+    window: W::Id,
+    /// Position of the tile when the move started.
+    start_pos: Point<f64, Logical>,
+    /// Total pointer movement since the start of the move.
+    delta: Point<f64, Logical>,
+}
+
 #[derive(Debug)]
 pub struct Layout<W: LayoutElement> {
     /// Monitors and workspaes in the layout.
@@ -358,6 +370,10 @@ pub struct Layout<W: LayoutElement> {
     last_active_workspace_id: HashMap<String, WorkspaceId>,
     /// Ongoing interactive move.
     interactive_move: Option<InteractiveMoveState<W>>,
+    /// Ongoing interactive move of a pinned window.
+    ///
+    /// Pinned windows are moved directly within their pinned space.
+    pinned_move: Option<PinnedMove<W>>,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
     /// Ongoing drag of a workspace in the overview.
@@ -779,6 +795,7 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            pinned_move: None,
             dnd: None,
             workspace_drag: None,
             workspace_drop_anim: None,
@@ -806,6 +823,7 @@ impl<W: LayoutElement> Layout<W> {
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
+            pinned_move: None,
             dnd: None,
             workspace_drag: None,
             workspace_drop_anim: None,
@@ -912,8 +930,25 @@ impl<W: LayoutElement> Layout<W> {
                     active_monitor_idx,
                 }
             }
-            MonitorSet::NoOutputs { workspaces } => {
+            MonitorSet::NoOutputs { mut workspaces } => {
                 let ws_id_to_activate = self.last_active_workspace_id.remove(&output.name());
+
+                // Take out the windows that were pinned before all outputs were disconnected.
+                let mut pinned = Vec::new();
+                for ws in &mut workspaces {
+                    let ids: Vec<_> = ws
+                        .tiles()
+                        .filter(|tile| tile.restore_to_pinned)
+                        .map(|tile| tile.window().id().clone())
+                        .collect();
+                    // Bottom to top to preserve the stacking order.
+                    for id in ids.iter().rev() {
+                        let mut removed = ws.remove_tile(id, Transaction::new());
+                        removed.tile.restore_to_pinned = false;
+                        pinned.push(removed.tile);
+                    }
+                }
+                workspaces.retain(|ws| ws.has_windows_or_name());
 
                 let mut monitor = Monitor::new(
                     output,
@@ -925,6 +960,10 @@ impl<W: LayoutElement> Layout<W> {
                 );
                 monitor.overview_open = self.overview_open;
                 monitor.set_overview_progress(self.overview_progress.as_ref());
+
+                for tile in pinned {
+                    monitor.add_pinned_tile(tile, false);
+                }
 
                 MonitorSet::Normal {
                     monitors: vec![monitor],
@@ -946,12 +985,32 @@ impl<W: LayoutElement> Layout<W> {
                     .iter()
                     .position(|mon| &mon.output == output)
                     .expect("trying to remove non-existing output");
-                let monitor = monitors.remove(idx);
+                let mut monitor = monitors.remove(idx);
 
                 self.last_active_workspace_id.insert(
                     monitor.output_name().clone(),
                     monitor.workspaces[monitor.active_workspace_idx].id(),
                 );
+
+                let mut pinned = monitor.take_pinned_tiles();
+
+                if monitors.is_empty() {
+                    // There's no pinned layer without outputs, so temporarily put the pinned
+                    // windows into the active workspace as floating.
+                    let ws = monitor.active_workspace();
+                    for mut removed in pinned.drain(..) {
+                        removed.tile.restore_to_pinned = true;
+                        ws.add_tile(
+                            removed.tile,
+                            WorkspaceAddWindowTarget::Auto,
+                            ActivateWindow::No,
+                            removed.width,
+                            false,
+                            true,
+                            None,
+                        );
+                    }
+                }
 
                 let mut workspaces = monitor.into_workspaces();
 
@@ -988,6 +1047,11 @@ impl<W: LayoutElement> Layout<W> {
                             })
                             .collect();
                         monitors[target_idx].append_workspaces(target_workspaces);
+                    }
+
+                    // Move the pinned windows to the primary monitor.
+                    for removed in pinned {
+                        monitors[primary_idx].add_pinned_tile(removed.tile, false);
                     }
 
                     MonitorSet::Normal {
@@ -1037,6 +1101,7 @@ impl<W: LayoutElement> Layout<W> {
         height: Option<PresetSize>,
         is_full_width: bool,
         is_floating: bool,
+        mut is_pinned: bool,
         activate: ActivateWindow,
     ) -> Option<&Output> {
         let scrolling_height = height.map(SizeChange::from);
@@ -1048,6 +1113,54 @@ impl<W: LayoutElement> Layout<W> {
                 active_monitor_idx,
                 ..
             } => {
+                // Floating children of pinned windows (e.g. dialogs) are pinned too.
+                let mut pinned_parent = None;
+                if let AddWindowTarget::NextTo(next_to) = target {
+                    if let Some(mon_idx) = monitors
+                        .iter()
+                        .position(|mon| mon.has_pinned_window(next_to))
+                    {
+                        pinned_parent = Some((mon_idx, next_to));
+                        if is_floating {
+                            is_pinned = true;
+                        }
+                    }
+                }
+
+                // Pinned windows cannot be fullscreen or maximized.
+                if is_pinned && window.pending_sizing_mode().is_normal() {
+                    let mon_idx = match (pinned_parent, target) {
+                        (Some((mon_idx, _)), _) => mon_idx,
+                        (None, AddWindowTarget::Output(output)) => monitors
+                            .iter()
+                            .position(|mon| mon.output == *output)
+                            .unwrap(),
+                        (None, AddWindowTarget::Workspace(ws_id)) => {
+                            monitors.iter().position(|mon| mon.has_ws(ws_id)).unwrap()
+                        }
+                        (None, AddWindowTarget::NextTo(next_to)) => monitors
+                            .iter()
+                            .position(|mon| mon.has_window(next_to))
+                            .unwrap_or(*active_monitor_idx),
+                        (None, AddWindowTarget::Auto) => *active_monitor_idx,
+                    };
+
+                    let mon = &mut monitors[mon_idx];
+                    let tile = mon.workspaces[0].make_tile(window);
+                    let activate = activate.map_smart(|| true);
+                    if let Some((_, next_to)) = pinned_parent {
+                        mon.add_pinned_tile_above(next_to, tile, activate);
+                    } else {
+                        mon.add_pinned_tile(tile, activate);
+                    }
+
+                    if activate {
+                        *active_monitor_idx = mon_idx;
+                    }
+
+                    return Some(&mon.output);
+                }
+
                 let (mon_idx, target) = match target {
                     AddWindowTarget::Auto => (*active_monitor_idx, MonitorAddWindowTarget::Auto),
                     AddWindowTarget::Output(output) => {
@@ -1089,6 +1202,10 @@ impl<W: LayoutElement> Layout<W> {
                                 .position(|mon| mon.output == output)
                                 .unwrap_or(*active_monitor_idx);
 
+                            (mon_idx, MonitorAddWindowTarget::Auto)
+                        } else if let Some((mon_idx, _)) = pinned_parent {
+                            // Non-floating children of pinned windows open on the active
+                            // workspace.
                             (mon_idx, MonitorAddWindowTarget::Auto)
                         } else {
                             let mon_idx = monitors
@@ -1188,7 +1305,16 @@ impl<W: LayoutElement> Layout<W> {
 
                 let scrolling_width = ws.resolve_scrolling_width(&window, width);
 
-                let tile = ws.make_tile(window);
+                let mut tile = ws.make_tile(window);
+
+                // There's no pinned layer without outputs, so add pinned windows as floating.
+                let is_floating = if is_pinned && tile.window().pending_sizing_mode().is_normal() {
+                    tile.restore_to_pinned = true;
+                    true
+                } else {
+                    is_floating
+                };
+
                 ws.add_tile(
                     tile,
                     target,
@@ -1216,6 +1342,18 @@ impl<W: LayoutElement> Layout<W> {
         window: &W::Id,
         transaction: Transaction,
     ) -> Option<RemovedTile<W>> {
+        if self
+            .pinned_move
+            .as_ref()
+            .is_some_and(|move_| move_.window == *window)
+        {
+            self.pinned_move = None;
+        }
+
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            return Some(mon.remove_pinned_tile(window));
+        }
+
         if let Some(state) = &self.interactive_move {
             match state {
                 InteractiveMoveState::Starting { window_id, .. } => {
@@ -1307,6 +1445,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn descendants_added(&mut self, id: &W::Id) -> bool {
+        if let Some(mon) = self.monitor_with_pinned_window_mut(id) {
+            return mon.pinned_mut().descendants_added(id);
+        }
+
         for ws in self.workspaces_mut() {
             if ws.descendants_added(id) {
                 return true;
@@ -1327,6 +1469,11 @@ impl<W: LayoutElement> Layout<W> {
                 move_.tile.update_window();
                 return;
             }
+        }
+
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            mon.pinned_mut().update_window(window, serial);
+            return;
         }
 
         match &mut self.monitor_set {
@@ -1470,6 +1617,14 @@ impl<W: LayoutElement> Layout<W> {
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
+                    if let Some(tile) = mon
+                        .pinned
+                        .tiles()
+                        .find(|tile| tile.window().is_wl_surface(wl_surface))
+                    {
+                        return Some((tile.window(), Some(&mon.output)));
+                    }
+
                     for ws in &mon.workspaces {
                         if let Some(window) = ws.find_wl_surface(wl_surface) {
                             return Some((window, Some(&mon.output)));
@@ -1502,6 +1657,14 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
+                    if let Some(tile) = mon
+                        .pinned
+                        .tiles_mut()
+                        .find(|tile| tile.window().is_wl_surface(wl_surface))
+                    {
+                        return Some((tile.window_mut(), Some(&mon.output)));
+                    }
+
                     for ws in &mut mon.workspaces {
                         if let Some(window) = ws.find_wl_surface_mut(wl_surface) {
                             return Some((window, Some(&mon.output)));
@@ -1555,6 +1718,10 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(mon) = self.monitor_with_pinned_window(window) {
+            return mon.pinned().popup_target_rect(window).unwrap();
+        }
+
         self.workspaces()
             .find_map(|(_, _, ws)| ws.popup_target_rect(window, overflow))
             .unwrap()
@@ -1576,6 +1743,10 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == window {
                 return 0.;
             }
+        }
+
+        if self.monitor_with_pinned_window(window).is_some() {
+            return 0.;
         }
 
         for mon in self.monitors() {
@@ -1605,6 +1776,11 @@ impl<W: LayoutElement> Layout<W> {
         let MonitorSet::Normal { monitors, .. } = &self.monitor_set else {
             return true;
         };
+
+        // Pinned windows are always visible.
+        if monitors.iter().any(|mon| mon.has_pinned_window(window)) {
+            return true;
+        }
 
         let (mon, ws_idx) = monitors
             .iter()
@@ -1641,9 +1817,15 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         for (monitor_idx, mon) in monitors.iter_mut().enumerate() {
+            if mon.activate_pinned_window(window, true) {
+                *active_monitor_idx = monitor_idx;
+                return;
+            }
+
             for (workspace_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                 if ws.activate_window(window) {
                     *active_monitor_idx = monitor_idx;
+                    mon.pinned_is_active = false;
 
                     // If currently in the middle of a vertical swipe between the target workspace
                     // and some other, don't switch the workspace.
@@ -1677,9 +1859,15 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         for (monitor_idx, mon) in monitors.iter_mut().enumerate() {
+            if mon.activate_pinned_window(window, false) {
+                *active_monitor_idx = monitor_idx;
+                return;
+            }
+
             for (workspace_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                 if ws.activate_window_without_raising(window) {
                     *active_monitor_idx = monitor_idx;
+                    mon.pinned_is_active = false;
 
                     // If currently in the middle of a vertical swipe between the target workspace
                     // and some other, don't switch the workspace.
@@ -1751,7 +1939,7 @@ impl<W: LayoutElement> Layout<W> {
             .into_iter();
 
         let mon = monitors.iter().find(|mon| &mon.output == output).unwrap();
-        let mon_windows = mon.workspaces.iter().flat_map(|ws| ws.windows());
+        let mon_windows = mon.windows();
 
         moving_window.chain(mon_windows)
     }
@@ -1773,9 +1961,10 @@ impl<W: LayoutElement> Layout<W> {
             .iter_mut()
             .find(|mon| &mon.output == output)
             .unwrap();
+        let pinned_windows = mon.pinned.tiles_mut().map(Tile::window_mut);
         let mon_windows = mon.workspaces.iter_mut().flat_map(|ws| ws.windows_mut());
 
-        moving_window.chain(mon_windows)
+        moving_window.chain(pinned_windows).chain(mon_windows)
     }
 
     pub fn with_windows(
@@ -1791,6 +1980,10 @@ impl<W: LayoutElement> Layout<W> {
         match &self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
+                    for (tile, layout) in mon.pinned.tiles_with_ipc_layouts() {
+                        f(tile.window(), Some(&mon.output), None, layout);
+                    }
+
                     for ws in &mon.workspaces {
                         for (tile, layout) in ws.tiles_with_ipc_layouts() {
                             f(tile.window(), Some(&mon.output), Some(ws.id()), layout);
@@ -1816,6 +2009,10 @@ impl<W: LayoutElement> Layout<W> {
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
+                    for tile in mon.pinned.tiles_mut() {
+                        f(tile.window_mut(), Some(&mon.output));
+                    }
+
                     for ws in &mut mon.workspaces {
                         for win in ws.windows_mut() {
                             f(win, Some(&mon.output));
@@ -1830,6 +2027,45 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
+        }
+    }
+
+    fn monitor_with_pinned_window(&self, window: &W::Id) -> Option<&Monitor<W>> {
+        self.monitors().find(|mon| mon.has_pinned_window(window))
+    }
+
+    fn monitor_with_pinned_window_mut(&mut self, window: &W::Id) -> Option<&mut Monitor<W>> {
+        self.monitors_mut()
+            .find(|mon| mon.has_pinned_window(window))
+    }
+
+    /// Returns whether the given window is pinned.
+    pub fn is_window_pinned(&self, window: &W::Id) -> bool {
+        self.monitor_with_pinned_window(window).is_some()
+    }
+
+    /// Returns the pinned space targeted by an action.
+    ///
+    /// With `Some(window)`, this is the pinned space containing that window, if any. With `None`,
+    /// this is the pinned space of the active monitor if it has focus.
+    fn pinned_target_mut(&mut self, window: Option<&W::Id>) -> Option<&mut FloatingSpace<W>> {
+        if let Some(window) = window {
+            self.monitor_with_pinned_window_mut(window)
+                .map(|mon| mon.pinned_mut())
+        } else {
+            self.active_monitor()
+                .filter(|mon| mon.pinned_is_active)
+                .map(|mon| mon.pinned_mut())
+        }
+    }
+
+    /// Returns whether an action on `window` targets the pinned layer.
+    fn targets_pinned(&self, window: Option<&W::Id>) -> bool {
+        if let Some(window) = window {
+            self.is_window_pinned(window)
+        } else {
+            self.active_monitor_ref()
+                .is_some_and(|mon| mon.pinned_is_active)
         }
     }
 
@@ -1902,6 +2138,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_left(&mut self, focus: bool) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_left();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1909,6 +2150,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_right(&mut self, focus: bool) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_right();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1916,6 +2162,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_first(&mut self, focus: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1923,6 +2174,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_last(&mut self, focus: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1930,6 +2186,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_left_or_to_output(&mut self, output: &Output) -> bool {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_left();
+            return false;
+        }
+
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.move_left(true) {
                 return false;
@@ -1941,6 +2202,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_right_or_to_output(&mut self, output: &Output) -> bool {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_right();
+            return false;
+        }
+
         if let Some(workspace) = self.active_workspace_mut() {
             if workspace.move_right(true) {
                 return false;
@@ -1952,6 +2218,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_index(&mut self, index: usize, focus: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1959,6 +2230,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down(&mut self, focus: bool) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_down();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1966,6 +2242,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up(&mut self, focus: bool) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_up();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -1973,6 +2254,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_down();
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -1980,6 +2266,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_up_or_to_workspace_up(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.move_up();
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -1991,6 +2282,10 @@ impl<W: LayoutElement> Layout<W> {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if self.targets_pinned(window) {
+            return;
         }
 
         let workspace = if let Some(window) = window {
@@ -2016,6 +2311,10 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if self.targets_pinned(window) {
+            return;
+        }
+
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -2033,6 +2332,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_left(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_left();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2040,6 +2344,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_right(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_right();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2047,6 +2356,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column_first(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_leftmost();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2054,6 +2368,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column_last(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_rightmost();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2061,6 +2380,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column_right_or_first(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if !pinned.focus_right() {
+                pinned.focus_leftmost();
+            }
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2068,6 +2394,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column_left_or_last(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if !pinned.focus_left() {
+                pinned.focus_rightmost();
+            }
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2075,6 +2408,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column(&mut self, index: usize) {
+        // Move the focus from the pinned windows to the workspace.
+        if let Some(mon) = self.active_monitor() {
+            mon.focus_workspace();
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2082,7 +2420,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_up_or_output(&mut self, output: &Output) -> bool {
-        if let Some(workspace) = self.active_workspace_mut() {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if pinned.focus_up() {
+                return false;
+            }
+        } else if let Some(workspace) = self.active_workspace_mut() {
             if workspace.focus_up() {
                 return false;
             }
@@ -2093,7 +2435,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_down_or_output(&mut self, output: &Output) -> bool {
-        if let Some(workspace) = self.active_workspace_mut() {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if pinned.focus_down() {
+                return false;
+            }
+        } else if let Some(workspace) = self.active_workspace_mut() {
             if workspace.focus_down() {
                 return false;
             }
@@ -2104,7 +2450,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column_left_or_output(&mut self, output: &Output) -> bool {
-        if let Some(workspace) = self.active_workspace_mut() {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if pinned.focus_left() {
+                return false;
+            }
+        } else if let Some(workspace) = self.active_workspace_mut() {
             if workspace.focus_left() {
                 return false;
             }
@@ -2115,7 +2465,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_column_right_or_output(&mut self, output: &Output) -> bool {
-        if let Some(workspace) = self.active_workspace_mut() {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if pinned.focus_right() {
+                return false;
+            }
+        } else if let Some(workspace) = self.active_workspace_mut() {
             if workspace.focus_right() {
                 return false;
             }
@@ -2126,6 +2480,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_in_column(&mut self, index: u8) {
+        // Move the focus from the pinned windows to the workspace.
+        if let Some(mon) = self.active_monitor() {
+            mon.focus_workspace();
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2133,6 +2492,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_down(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_down();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2140,6 +2504,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_up(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_up();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2147,6 +2516,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_down_or_left(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_down();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2154,6 +2528,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_down_or_right(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_down();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2161,6 +2540,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_up_or_left(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_up();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2168,6 +2552,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_up_or_right(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_up();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2175,6 +2564,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_or_workspace_down(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_down();
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2182,6 +2576,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_or_workspace_up(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_up();
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2189,6 +2588,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_top(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_topmost();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2196,6 +2600,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_bottom(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.focus_bottommost();
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2203,6 +2612,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_down_or_top(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if !pinned.focus_down() {
+                pinned.focus_topmost();
+            }
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2210,6 +2626,13 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_window_up_or_bottom(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            if !pinned.focus_up() {
+                pinned.focus_bottommost();
+            }
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2217,6 +2640,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_up(&mut self, focus: bool) {
+        // Moving a pinned window to a workspace unpins it.
+        self.unpin_for_move(None);
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2229,6 +2655,9 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_to_workspace_down(&mut self, focus: bool) {
+        // Moving a pinned window to a workspace unpins it.
+        self.unpin_for_move(None);
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2251,6 +2680,9 @@ impl<W: LayoutElement> Layout<W> {
                 return;
             }
         }
+
+        // Moving a pinned window to a workspace unpins it.
+        self.unpin_for_move(window);
 
         let monitor = if let Some(window) = window {
             match &mut self.monitor_set {
@@ -2281,6 +2713,9 @@ impl<W: LayoutElement> Layout<W> {
         below: bool,
         focus: bool,
     ) {
+        // Moving a pinned window to a workspace unpins it.
+        self.unpin_for_move(None);
+
         let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
             return;
         };
@@ -2311,6 +2746,11 @@ impl<W: LayoutElement> Layout<W> {
         below: bool,
         focus: bool,
     ) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some((output, idx)) = self.add_workspace_for_move(reference, below) else {
             return;
         };
@@ -2371,6 +2811,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace_up(&mut self, activate: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2378,6 +2823,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace_down(&mut self, activate: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2385,6 +2835,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn move_column_to_workspace(&mut self, idx: usize, activate: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(monitor) = self.active_monitor() else {
             return;
         };
@@ -2427,6 +2882,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn consume_into_column(&mut self) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2434,6 +2894,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn expel_from_column(&mut self) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2441,6 +2906,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn swap_window_in_direction(&mut self, direction: ScrollDirection, focus: bool) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2448,6 +2918,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_column_tabbed_display(&mut self) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2455,6 +2930,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_column_display(&mut self, display: ColumnDisplay) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2462,6 +2942,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn center_column(&mut self) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.center_window(None);
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2473,6 +2958,11 @@ impl<W: LayoutElement> Layout<W> {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if let Some(pinned) = self.pinned_target_mut(id) {
+            pinned.center_window(id);
+            return;
         }
 
         let workspace = if let Some(id) = id {
@@ -2488,6 +2978,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn center_visible_columns(&mut self) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -2552,6 +3047,16 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<(&W, HitType)> {
         let mon = self.monitor_for_output(output)?;
         mon.window_under(pos_within_output)
+    }
+
+    /// Returns the pinned window under the cursor and the hit type.
+    pub fn pinned_window_under(
+        &self,
+        output: &Output,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, HitType)> {
+        let mon = self.monitor_for_output(output)?;
+        mon.pinned_window_under(pos_within_output)
     }
 
     pub fn resize_edges_under(
@@ -2664,6 +3169,23 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
             }
+        }
+
+        if let Some(move_) = &self.pinned_move {
+            assert!(
+                self.is_window_pinned(&move_.window),
+                "pinned move must be on an existing pinned window"
+            );
+            assert!(
+                self.interactive_move.is_none(),
+                "pinned move and interactive move cannot happen at once"
+            );
+        }
+        if let Some(id) = &move_win_id {
+            assert!(
+                !self.is_window_pinned(id),
+                "interactive move cannot be on a pinned window"
+            );
         }
 
         let mut seen_workspace_id = HashSet::new();
@@ -2854,13 +3376,16 @@ impl<W: LayoutElement> Layout<W> {
                         dnd.hold = None;
                     }
                 } else if is_dnd {
+                    // Pinned windows are always visible, so there's nothing to activate on hold.
+                    let over_pinned = mon.pinned_window_under(pos_within_output).is_some();
                     let target = mon
                         .window_under(pos_within_output)
                         .map(|(win, _)| DndHoldTarget::Window(win.id().clone()))
                         .or_else(|| {
                             mon.workspace_under_narrow(pos_within_output)
                                 .map(|ws| DndHoldTarget::Workspace(ws.id()))
-                        });
+                        })
+                        .filter(|_| !over_pinned);
 
                     let dnd = self.dnd.as_mut().unwrap();
                     if let Some(target) = target {
@@ -3249,6 +3774,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_width(&mut self, forwards: bool) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.toggle_window_width(None, forwards);
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3260,6 +3790,11 @@ impl<W: LayoutElement> Layout<W> {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if let Some(pinned) = self.pinned_target_mut(window) {
+            pinned.toggle_window_width(window, forwards);
+            return;
         }
 
         let workspace = if let Some(window) = window {
@@ -3285,6 +3820,11 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(pinned) = self.pinned_target_mut(window) {
+            pinned.toggle_window_height(window, forwards);
+            return;
+        }
+
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -3302,6 +3842,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn toggle_full_width(&mut self) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3309,6 +3854,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn set_column_width(&mut self, change: SizeChange) {
+        if let Some(pinned) = self.pinned_target_mut(None) {
+            pinned.set_window_width(None, change, true);
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3320,6 +3870,11 @@ impl<W: LayoutElement> Layout<W> {
             if window.is_none() || window == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if let Some(pinned) = self.pinned_target_mut(window) {
+            pinned.set_window_width(window, change, true);
+            return;
         }
 
         let workspace = if let Some(window) = window {
@@ -3345,6 +3900,11 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(pinned) = self.pinned_target_mut(window) {
+            pinned.set_window_height(window, change, true);
+            return;
+        }
+
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -3368,6 +3928,10 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if self.targets_pinned(window) {
+            return;
+        }
+
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -3385,6 +3949,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn expand_column_to_available_width(&mut self) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3438,6 +4007,12 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        // Pinned windows are floating, so toggling floating unpins them into the tiling layout.
+        if self.targets_pinned(window) {
+            self.set_window_pinned(window, false);
+            return;
+        }
+
         let workspace = if let Some(window) = window {
             Some(
                 self.workspaces_mut()
@@ -3454,6 +4029,78 @@ impl<W: LayoutElement> Layout<W> {
         workspace.toggle_window_floating(window);
     }
 
+    pub fn toggle_window_pinned(&mut self, window: Option<&W::Id>) {
+        let pinned = self.targets_pinned(window);
+        self.set_window_pinned(window, !pinned);
+    }
+
+    pub fn set_window_pinned(&mut self, window: Option<&W::Id>, pinned: bool) {
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if window.is_none() || window == Some(move_.tile.window().id()) {
+                // FIXME: support pinning an interactively moved window.
+                return;
+            }
+        }
+
+        if self.targets_pinned(window) == pinned {
+            return;
+        }
+
+        let focus_id = self.focus().map(|win| win.id().clone());
+        let Some(id) = window.cloned().or(focus_id.clone()) else {
+            return;
+        };
+        let target_is_active = focus_id.as_ref() == Some(&id);
+
+        // Stop any ongoing interactive move or resize of this window first.
+        if let Some(InteractiveMoveState::Starting { window_id, .. }) = &self.interactive_move {
+            if *window_id == id {
+                self.interactive_move_end(&id);
+            }
+        }
+        if self
+            .pinned_move
+            .as_ref()
+            .is_some_and(|move_| move_.window == id)
+        {
+            self.pinned_move = None;
+        }
+        self.interactive_resize_end(&id);
+
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            // There's no pinned layer without outputs.
+            return;
+        };
+
+        if pinned {
+            let Some(mon_idx) = monitors
+                .iter()
+                .position(|mon| mon.workspaces.iter().any(|ws| ws.has_window(&id)))
+            else {
+                return;
+            };
+
+            monitors[mon_idx].pin_window(&id, target_is_active);
+            if target_is_active {
+                *active_monitor_idx = mon_idx;
+            }
+        } else {
+            let Some(mon_idx) = monitors.iter().position(|mon| mon.has_pinned_window(&id)) else {
+                return;
+            };
+
+            monitors[mon_idx].unpin_window(&id, target_is_active);
+            if target_is_active {
+                *active_monitor_idx = mon_idx;
+            }
+        }
+    }
+
     pub fn set_window_floating(&mut self, window: Option<&W::Id>, floating: bool) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
@@ -3462,6 +4109,13 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 return;
             }
+        }
+
+        if self.targets_pinned(window) {
+            if !floating {
+                self.set_window_pinned(window, false);
+            }
+            return;
         }
 
         let workspace = if let Some(window) = window {
@@ -3481,6 +4135,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_floating(&mut self) {
+        // Move the focus from the pinned windows to the workspace.
+        if let Some(mon) = self.active_monitor() {
+            mon.focus_workspace();
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3488,6 +4147,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn focus_tiling(&mut self) {
+        // Move the focus from the pinned windows to the workspace.
+        if let Some(mon) = self.active_monitor() {
+            mon.focus_workspace();
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3495,6 +4159,11 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn switch_focus_floating_tiling(&mut self) {
+        // Move the focus from the pinned windows to the workspace.
+        if let Some(mon) = self.active_monitor() {
+            mon.focus_workspace();
+        }
+
         let Some(workspace) = self.active_workspace_mut() else {
             return;
         };
@@ -3512,6 +4181,11 @@ impl<W: LayoutElement> Layout<W> {
             if id.is_none() || id == Some(move_.tile.window().id()) {
                 return;
             }
+        }
+
+        if let Some(pinned) = self.pinned_target_mut(id) {
+            pinned.move_window(id, x, y, animate);
+            return;
         }
 
         let workspace = if let Some(id) = id {
@@ -3551,6 +4225,16 @@ impl<W: LayoutElement> Layout<W> {
     ) {
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if window.is_none() || window == Some(move_.tile.window().id()) {
+                return;
+            }
+        }
+
+        if self.targets_pinned(window) {
+            if target_ws_idx.is_some() {
+                // Moving a pinned window to a specific workspace unpins it.
+                self.unpin_for_move(window);
+            } else {
+                self.move_pinned_to_output(window, output, activate);
                 return;
             }
         }
@@ -3644,12 +4328,77 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Unpins the window targeted by a move to a workspace, if it's pinned.
+    fn unpin_for_move(&mut self, window: Option<&W::Id>) {
+        if self.targets_pinned(window) {
+            self.set_window_pinned(window, false);
+        }
+    }
+
+    fn move_pinned_to_output(
+        &mut self,
+        window: Option<&W::Id>,
+        output: &Output,
+        activate: ActivateWindow,
+    ) {
+        let MonitorSet::Normal {
+            monitors,
+            active_monitor_idx,
+            ..
+        } = &mut self.monitor_set
+        else {
+            return;
+        };
+
+        let Some(new_idx) = monitors.iter().position(|mon| &mon.output == output) else {
+            return;
+        };
+
+        let (mon_idx, id) = if let Some(window) = window {
+            let Some(mon_idx) = monitors
+                .iter()
+                .position(|mon| mon.has_pinned_window(window))
+            else {
+                return;
+            };
+            (mon_idx, window.clone())
+        } else {
+            let mon_idx = *active_monitor_idx;
+            let Some(win) = monitors[mon_idx].pinned.active_window() else {
+                return;
+            };
+            (mon_idx, win.id().clone())
+        };
+
+        if mon_idx == new_idx {
+            return;
+        }
+
+        let mon = &monitors[mon_idx];
+        let activate = activate.map_smart(|| {
+            mon_idx == *active_monitor_idx && mon.active_window().map(|win| win.id()) == Some(&id)
+        });
+
+        let mut removed = monitors[mon_idx].remove_pinned_tile(&id);
+        removed.tile.stop_move_animations();
+
+        monitors[new_idx].add_pinned_tile(removed.tile, activate);
+        if activate {
+            *active_monitor_idx = new_idx;
+        }
+    }
+
     pub fn move_column_to_output(
         &mut self,
         output: &Output,
         target_ws_idx: Option<usize>,
         activate: bool,
     ) {
+        // Tiling-only action, does nothing for pinned windows.
+        if self.targets_pinned(None) {
+            return;
+        }
+
         if let MonitorSet::Normal {
             monitors,
             active_monitor_idx,
@@ -3781,6 +4530,14 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        // Pinned windows cannot be fullscreen or maximized, so unpin them first.
+        if self.is_window_pinned(id) {
+            if !is_fullscreen {
+                return;
+            }
+            self.set_window_pinned(Some(id), false);
+        }
+
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
                 ws.set_fullscreen(id, is_fullscreen);
@@ -3794,6 +4551,11 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == id {
                 return;
             }
+        }
+
+        // Pinned windows cannot be fullscreen or maximized, so unpin them first.
+        if self.is_window_pinned(id) {
+            self.set_window_pinned(Some(id), false);
         }
 
         for ws in self.workspaces_mut() {
@@ -3856,6 +4618,14 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        // Pinned windows cannot be fullscreen or maximized, so unpin them first.
+        if self.is_window_pinned(id) {
+            if !maximize {
+                return;
+            }
+            self.set_window_pinned(Some(id), false);
+        }
+
         for ws in self.workspaces_mut() {
             if ws.has_window(id) {
                 ws.set_maximized(id, maximize);
@@ -3869,6 +4639,11 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == id {
                 return;
             }
+        }
+
+        // Pinned windows cannot be fullscreen or maximized, so unpin them first.
+        if self.is_window_pinned(id) {
+            self.set_window_pinned(Some(id), false);
         }
 
         for ws in self.workspaces_mut() {
@@ -4088,8 +4863,28 @@ impl<W: LayoutElement> Layout<W> {
         output: &Output,
         start_pos_within_output: Point<f64, Logical>,
     ) -> bool {
-        if self.interactive_move.is_some() {
+        if self.interactive_move.is_some() || self.pinned_move.is_some() {
             return false;
+        }
+
+        // Pinned windows are moved directly within their pinned space.
+        if let Some(mon) = self.monitor_with_pinned_window(&window_id) {
+            if mon.output() != output {
+                return false;
+            }
+
+            let (_, start_pos) = mon
+                .pinned()
+                .tiles_with_offsets()
+                .find(|(tile, _)| *tile.window().id() == window_id)
+                .unwrap();
+
+            self.pinned_move = Some(PinnedMove {
+                window: window_id,
+                start_pos,
+                delta: Point::from((0., 0.)),
+            });
+            return true;
         }
 
         let Some((mon, (ws, ws_geo))) = self.monitors().find_map(|mon| {
@@ -4150,6 +4945,32 @@ impl<W: LayoutElement> Layout<W> {
         output: Output,
         pointer_pos_within_output: Point<f64, Logical>,
     ) -> bool {
+        if let Some(move_) = &mut self.pinned_move {
+            if move_.window != *window {
+                return false;
+            }
+
+            move_.delta += delta;
+            let pos = move_.start_pos + move_.delta;
+
+            let window = move_.window.clone();
+            let Some(mon) = self.monitor_with_pinned_window_mut(&window) else {
+                self.pinned_move = None;
+                return false;
+            };
+
+            let pinned = mon.pinned_mut();
+            let working_area = pinned.working_area();
+            let pos = pos - working_area.loc;
+            pinned.move_window(
+                Some(&window),
+                PositionChange::SetFixed(pos.x),
+                PositionChange::SetFixed(pos.y),
+                false,
+            );
+            return true;
+        }
+
         let Some(state) = self.interactive_move.take() else {
             return false;
         };
@@ -4371,6 +5192,15 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn interactive_move_end(&mut self, window: &W::Id) {
+        if self
+            .pinned_move
+            .as_ref()
+            .is_some_and(|move_| move_.window == *window)
+        {
+            self.pinned_move = None;
+            return;
+        }
+
         let Some(move_) = &self.interactive_move else {
             return;
         };
@@ -4942,6 +5772,10 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn interactive_resize_begin(&mut self, window: W::Id, edges: ResizeEdge) -> bool {
+        if let Some(mon) = self.monitor_with_pinned_window_mut(&window) {
+            return mon.pinned_mut().interactive_resize_begin(window, edges);
+        }
+
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -4975,6 +5809,10 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            return mon.pinned_mut().interactive_resize_update(window, delta);
+        }
+
         match &mut self.monitor_set {
             MonitorSet::Normal { monitors, .. } => {
                 for mon in monitors {
@@ -5002,6 +5840,11 @@ impl<W: LayoutElement> Layout<W> {
             if move_.tile.window().id() == window {
                 return;
             }
+        }
+
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            mon.pinned_mut().interactive_resize_end(Some(window));
+            return;
         }
 
         match &mut self.monitor_set {
@@ -5196,6 +6039,11 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            mon.pinned_mut().start_open_animation(window);
+            return;
+        }
+
         for ws in self.workspaces_mut() {
             if ws.start_open_animation(window) {
                 return;
@@ -5232,6 +6080,16 @@ impl<W: LayoutElement> Layout<W> {
                 );
                 return;
             }
+        }
+
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            mon.store_pinned_unmap_snapshot_if_empty(
+                renderer,
+                xray,
+                xray_has_blocked_out_layers,
+                window,
+            );
+            return;
         }
 
         match &mut self.monitor_set {
@@ -5274,6 +6132,17 @@ impl<W: LayoutElement> Layout<W> {
                 let _ = move_.tile.take_unmap_snapshot();
                 return;
             }
+        }
+
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            if let Some(tile) = mon
+                .pinned_mut()
+                .tiles_mut()
+                .find(|tile| tile.window().id() == window)
+            {
+                let _ = tile.take_unmap_snapshot();
+            }
+            return;
         }
 
         match &mut self.monitor_set {
@@ -5331,6 +6200,12 @@ impl<W: LayoutElement> Layout<W> {
                 ws.start_close_animation_for_tile(renderer, snapshot, tile_size, tile_pos, blocker);
                 return;
             }
+        }
+
+        if let Some(mon) = self.monitor_with_pinned_window_mut(window) {
+            mon.pinned_mut()
+                .start_close_animation_for_window(renderer, window, blocker);
+            return;
         }
 
         match &mut self.monitor_set {
@@ -5446,6 +6321,12 @@ impl<W: LayoutElement> Layout<W> {
                         mon.dnd_scroll_gesture_end();
                     }
 
+                    let pinned_is_active = is_active && mon.pinned_is_active;
+                    mon.pinned.refresh(pinned_is_active, pinned_is_active);
+
+                    // While the pinned windows have focus, the workspaces are inactive.
+                    let is_active = is_active && !mon.pinned_is_active;
+
                     for (ws_idx, ws) in mon.workspaces.iter_mut().enumerate() {
                         let is_focused = is_active && ws_idx == mon.active_workspace_idx;
                         ws.refresh(is_active, is_focused);
@@ -5533,11 +6414,17 @@ impl<W: LayoutElement> Layout<W> {
             .map(|move_| (self.monitor_for_output(&move_.output), move_.tile.window()))
             .into_iter();
 
+        let pinned = self.monitors().flat_map(|mon| {
+            mon.pinned
+                .tiles()
+                .map(move |tile| (Some(mon), tile.window()))
+        });
+
         let rest = self
             .workspaces()
             .flat_map(|(mon, _, ws)| ws.windows().map(move |win| (mon, win)));
 
-        moving_window.chain(rest)
+        moving_window.chain(pinned).chain(rest)
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {

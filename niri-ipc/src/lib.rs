@@ -1085,6 +1085,17 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         id: Option<u64>,
     },
+    /// Pin or unpin the focused window.
+    ///
+    /// Pinned windows float above all workspaces, fullscreen windows and the overview, and stay
+    /// in place when switching workspaces. Unpinning moves the window to the tiling layout.
+    ToggleWindowPinned {
+        /// Id of the window to pin or unpin.
+        ///
+        /// If `None`, uses the focused window.
+        #[cfg_attr(feature = "clap", arg(long))]
+        id: Option<u64>,
+    },
     /// Move the focused window to the floating layout.
     MoveWindowToFloating {
         /// Id of the window to move.

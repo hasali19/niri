@@ -148,6 +148,7 @@ impl CompositorHandler for State {
                     // before mapping, so we need to compute open_floating at the last possible
                     // moment, that is here.
                     let is_floating = rules.compute_open_floating(toplevel);
+                    let is_pinned = rules.compute_open_pinned();
 
                     // Figure out if we should activate the window.
                     let activate = rules.open_focused.map(|focus| {
@@ -217,6 +218,7 @@ impl CompositorHandler for State {
                         height,
                         is_full_width,
                         is_floating,
+                        is_pinned,
                         activate,
                     );
                     let output = output.cloned();

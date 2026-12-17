@@ -7,17 +7,19 @@ use niri_config::{CornerRadius, LayoutPart};
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
 };
+use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::output::Output;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 
+use super::floating::{FloatingSpace, FloatingSpaceRenderElement};
 use super::insert_hint_element::{InsertHintElement, InsertHintRenderElement};
 use super::scrolling::{Column, ColumnWidth};
 use super::tile::Tile;
 use super::workspace::{
-    compute_working_area, OutputId, Workspace, WorkspaceAddWindowTarget, WorkspaceId,
-    WorkspaceRenderElement,
+    compute_working_area, resize_edges_for_pos_in_tile, OutputId, Workspace,
+    WorkspaceAddWindowTarget, WorkspaceId, WorkspaceRenderElement,
 };
-use super::{compute_overview_zoom, ActivateWindow, HitType, LayoutElement, Options};
+use super::{compute_overview_zoom, ActivateWindow, HitType, LayoutElement, Options, RemovedTile};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::RenderLayer;
@@ -25,7 +27,7 @@ use crate::niri_render_elements;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::solid_color::SolidColorRenderElement;
-use crate::render_helpers::xray::XrayPos;
+use crate::render_helpers::xray::{Xray, XrayPos};
 use crate::render_helpers::RenderCtx;
 use crate::rubber_band::RubberBand;
 use crate::utils::transaction::Transaction;
@@ -91,6 +93,15 @@ pub struct Monitor<W: LayoutElement> {
     pub(super) options: Rc<Options>,
     /// Layout config overrides for this monitor.
     layout_config: Option<niri_config::LayoutPart>,
+    /// Pinned floating windows.
+    ///
+    /// These are rendered above all workspaces (including fullscreen windows and the overview)
+    /// and keep their screen position regardless of workspace switches and the overview.
+    pub(super) pinned: FloatingSpace<W>,
+    /// Whether the focus is on the pinned windows rather than on the active workspace.
+    pub(super) pinned_is_active: bool,
+    /// Options for the pinned space, adjusted for the output scale.
+    pinned_options: Rc<Options>,
 }
 
 #[derive(Debug)]
@@ -346,7 +357,20 @@ impl<W: LayoutElement> Monitor<W> {
         let ws = Workspace::new(output.clone(), clock.clone(), options.clone());
         workspaces.push(ws);
 
+        let pinned_options =
+            Rc::new(Options::clone(&options).adjusted_for_scale(scale.fractional_scale()));
+        let pinned = FloatingSpace::new(
+            view_size,
+            working_area,
+            scale.fractional_scale(),
+            clock.clone(),
+            pinned_options.clone(),
+        );
+
         Self {
+            pinned,
+            pinned_is_active: false,
+            pinned_options,
             output_name: output.name(),
             output,
             scale,
@@ -424,7 +448,275 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn windows(&self) -> impl Iterator<Item = &W> {
-        self.workspaces.iter().flat_map(|ws| ws.windows())
+        let pinned = self.pinned.tiles().map(Tile::window);
+        pinned.chain(self.workspaces.iter().flat_map(|ws| ws.windows()))
+    }
+
+    pub fn pinned_windows(&self) -> impl Iterator<Item = &W> {
+        self.pinned.tiles().map(Tile::window)
+    }
+
+    pub fn pinned(&self) -> &FloatingSpace<W> {
+        &self.pinned
+    }
+
+    pub fn has_pinned_window(&self, window: &W::Id) -> bool {
+        self.pinned.has_window(window)
+    }
+
+    pub fn pinned_is_active(&self) -> bool {
+        self.pinned_is_active
+    }
+
+    /// Adds a tile to the pinned space of this monitor.
+    pub fn add_pinned_tile(&mut self, tile: Tile<W>, activate: bool) {
+        let win = tile.window();
+        win.set_preferred_scale_transform(self.scale, self.output.current_transform());
+        win.output_enter(&self.output);
+
+        self.pinned.add_tile(tile, activate);
+        if activate {
+            self.pinned_is_active = true;
+        }
+    }
+
+    /// Adds a tile to the pinned space of this monitor above another pinned tile.
+    pub fn add_pinned_tile_above(&mut self, above: &W::Id, tile: Tile<W>, activate: bool) {
+        let win = tile.window();
+        win.set_preferred_scale_transform(self.scale, self.output.current_transform());
+        win.output_enter(&self.output);
+
+        self.pinned.add_tile_above(above, tile, activate);
+        if activate {
+            self.pinned_is_active = true;
+        }
+    }
+
+    /// Removes a tile from the pinned space of this monitor.
+    pub fn remove_pinned_tile(&mut self, window: &W::Id) -> RemovedTile<W> {
+        let removed = self.pinned.remove_tile(window);
+        removed.tile.window().output_leave(&self.output);
+
+        if self.pinned.is_empty() {
+            self.pinned_is_active = false;
+        }
+
+        removed
+    }
+
+    /// Moves a window from one of this monitor's workspaces to the pinned space.
+    ///
+    /// The window keeps its current position on screen.
+    pub fn pin_window(&mut self, window: &W::Id, activate: bool) {
+        let ws_idx = self
+            .workspaces
+            .iter()
+            .position(|ws| ws.has_window(window))
+            .unwrap();
+
+        let zoom = self.overview_zoom();
+        let ws_geo = self.workspaces_render_geo().nth(ws_idx).unwrap();
+
+        let ws = &mut self.workspaces[ws_idx];
+
+        // Pinned windows cannot be fullscreen or maximized. This may move the window between
+        // tiling and floating, so do it before looking up its position.
+        ws.set_fullscreen(window, false);
+        ws.set_maximized(window, false);
+
+        let (_, tile_pos, _) = ws
+            .tiles_with_render_positions()
+            .find(|(tile, _, _)| tile.window().id() == window)
+            .unwrap();
+        let screen_pos = ws_geo.loc + tile_pos.upscale(zoom);
+        let was_floating = ws.is_floating(window);
+
+        let mut removed = ws.remove_tile(window, Transaction::new());
+        removed.tile.stop_move_animations();
+
+        // Keep tiled windows where they were on screen, unless they have a stored floating
+        // position. Floating windows already store their position relative to the working area,
+        // which is the same for the pinned space.
+        if !was_floating
+            && self
+                .pinned
+                .stored_or_default_tile_pos(&removed.tile)
+                .is_none()
+        {
+            let size = removed.tile.tile_size();
+            let pos = self.pinned.clamp_within_working_area(screen_pos, size);
+            removed.tile.floating_pos = Some(self.pinned.logical_to_size_frac(pos));
+        }
+
+        self.add_pinned_tile(removed.tile, activate);
+
+        if let Some((tile, new_pos)) = self
+            .pinned
+            .tiles_with_render_positions_mut(false)
+            .find(|(tile, _)| tile.window().id() == window)
+        {
+            tile.animate_move_from(screen_pos - new_pos);
+        }
+
+        if self.workspace_switch.is_none() {
+            self.clean_up_workspaces();
+        }
+    }
+
+    /// Moves a window from the pinned space into the tiling layout of the active workspace.
+    pub fn unpin_window(&mut self, window: &W::Id, activate: bool) {
+        let (_, old_pos) = self
+            .pinned
+            .tiles_with_render_positions()
+            .find(|(tile, _)| tile.window().id() == window)
+            .unwrap();
+
+        let mut removed = self.remove_pinned_tile(window);
+        removed.tile.stop_move_animations();
+
+        let activate = if activate {
+            ActivateWindow::Yes
+        } else {
+            ActivateWindow::No
+        };
+        let ws_id = self.active_workspace_ref().id();
+        self.add_tile(
+            removed.tile,
+            MonitorAddWindowTarget::Workspace {
+                id: ws_id,
+                column_idx: None,
+            },
+            activate,
+            true,
+            removed.width,
+            removed.is_full_width,
+            false,
+            None,
+        );
+
+        let zoom = self.overview_zoom();
+        if let Some((tile, new_pos, ws_geo)) =
+            self.workspaces_with_render_geo_mut(false)
+                .find_map(|(ws, geo)| {
+                    ws.tiles_with_render_positions_mut(false)
+                        .find(|(tile, _)| tile.window().id() == window)
+                        .map(|(tile, pos)| (tile, pos, geo))
+                })
+        {
+            let new_screen_pos = ws_geo.loc + new_pos.upscale(zoom);
+            tile.animate_move_from((old_pos - new_screen_pos).downscale(zoom));
+        }
+    }
+
+    /// Removes all tiles from the pinned space of this monitor.
+    pub fn take_pinned_tiles(&mut self) -> Vec<RemovedTile<W>> {
+        let ids: Vec<_> = self
+            .pinned
+            .tiles()
+            .map(|tile| tile.window().id().clone())
+            .collect();
+        // Remove bottom to top so that re-adding them in order preserves the stacking.
+        ids.iter()
+            .rev()
+            .map(|id| self.remove_pinned_tile(id))
+            .collect()
+    }
+
+    pub fn pinned_mut(&mut self) -> &mut FloatingSpace<W> {
+        &mut self.pinned
+    }
+
+    /// Activates a pinned window, if it's on this monitor.
+    pub fn activate_pinned_window(&mut self, window: &W::Id, raise: bool) -> bool {
+        let activated = if raise {
+            self.pinned.activate_window(window)
+        } else {
+            self.pinned.activate_window_without_raising(window)
+        };
+        if activated {
+            self.pinned_is_active = true;
+        }
+        activated
+    }
+
+    /// Moves the focus away from the pinned windows to the active workspace.
+    pub fn focus_workspace(&mut self) {
+        self.pinned_is_active = false;
+    }
+
+    /// Moves the focus to the pinned windows, if there are any.
+    pub fn focus_pinned(&mut self) {
+        if !self.pinned.is_empty() {
+            self.pinned_is_active = true;
+        }
+    }
+
+    pub fn pinned_window_under(
+        &self,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&W, HitType)> {
+        self.pinned
+            .tiles_with_render_positions()
+            .find_map(|(tile, tile_pos)| HitType::hit_tile(tile, tile_pos, pos_within_output))
+    }
+
+    pub fn pinned_resize_edges_under(
+        &self,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<Option<ResizeEdge>> {
+        self.pinned
+            .tiles_with_render_positions()
+            .find_map(|(tile, tile_pos)| {
+                let pos_within_tile = pos_within_output - tile_pos;
+                tile.hit(pos_within_tile)?;
+                Some(Some(resize_edges_for_pos_in_tile(
+                    tile.tile_size(),
+                    pos_within_tile,
+                )))
+            })
+    }
+
+    pub fn store_pinned_unmap_snapshot_if_empty(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        mut xray: Option<&mut Xray>,
+        xray_has_blocked_out_layers: bool,
+        window: &W::Id,
+    ) {
+        let view_size = self.view_size;
+        for (tile, tile_pos) in self.pinned.tiles_with_render_positions_mut(false) {
+            if tile.window().id() == window {
+                let view_pos = Point::from((-tile_pos.x, -tile_pos.y));
+                let view_rect = Rectangle::new(view_pos, view_size);
+                tile.update_render_elements(false, view_rect);
+                let xray_pos = XrayPos::default().offset(tile_pos);
+                tile.store_unmap_snapshot_if_empty(
+                    renderer,
+                    xray.as_deref_mut(),
+                    xray_has_blocked_out_layers,
+                    xray_pos,
+                );
+                return;
+            }
+        }
+    }
+
+    pub fn render_pinned<R: NiriRenderer>(
+        &self,
+        ctx: RenderCtx<R>,
+        focus_ring: bool,
+        push: &mut dyn FnMut(FloatingSpaceRenderElement<R>),
+    ) {
+        let view_rect = Rectangle::from_size(self.view_size);
+        let focus_ring = focus_ring && self.pinned_is_active;
+        self.pinned.render(
+            ctx,
+            XrayPos::default(),
+            view_rect,
+            focus_ring,
+            RenderLayer::Normal,
+            push,
+        );
     }
 
     pub fn has_window(&self, window: &W::Id) -> bool {
@@ -621,6 +913,7 @@ impl<W: LayoutElement> Monitor<W> {
     ) {
         let (mut workspace_idx, target) = self.resolve_add_window_target(target);
 
+        let id = tile.window().id().clone();
         let workspace = &mut self.workspaces[workspace_idx];
 
         workspace.add_tile(
@@ -650,6 +943,18 @@ impl<W: LayoutElement> Monitor<W> {
 
         if allow_to_activate_workspace && activate.map_smart(|| false) {
             self.activate_workspace(workspace_idx);
+        }
+
+        // If the new window got focused, move the focus away from the pinned windows.
+        if allow_to_activate_workspace
+            && activate != ActivateWindow::No
+            && workspace_idx == self.active_workspace_idx
+            && self
+                .active_workspace_ref()
+                .active_window()
+                .is_some_and(|win| win.id() == &id)
+        {
+            self.pinned_is_active = false;
         }
     }
 
@@ -1069,6 +1374,12 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn active_window(&self) -> Option<&W> {
+        if self.pinned_is_active {
+            if let Some(win) = self.pinned.active_window() {
+                return Some(win);
+            }
+        }
+
         self.active_workspace_ref().active_window()
     }
 
@@ -1110,6 +1421,8 @@ impl<W: LayoutElement> Monitor<W> {
         for ws in &mut self.workspaces {
             ws.advance_animations();
         }
+
+        self.pinned.advance_animations();
     }
 
     pub(super) fn are_animations_ongoing(&self) -> bool {
@@ -1117,6 +1430,7 @@ impl<W: LayoutElement> Monitor<W> {
             .as_ref()
             .is_some_and(|s| s.is_animation_ongoing())
             || self.workspaces.iter().any(|ws| ws.are_animations_ongoing())
+            || self.pinned.are_animations_ongoing()
     }
 
     pub fn are_transitions_ongoing(&self) -> bool {
@@ -1125,9 +1439,20 @@ impl<W: LayoutElement> Monitor<W> {
                 .workspaces
                 .iter()
                 .any(|ws| ws.are_transitions_ongoing())
+            || self.pinned.are_transitions_ongoing()
     }
 
     pub fn update_render_elements(&mut self, is_active: bool) {
+        let view_rect = Rectangle::from_size(self.view_size);
+        self.pinned.update_render_elements(
+            is_active && self.pinned_is_active,
+            view_rect,
+            RenderLayer::Normal,
+        );
+
+        // Workspaces are inactive while the pinned windows have focus.
+        let is_active = is_active && !self.pinned_is_active;
+
         let mut insert_hint_ws_geo = None;
         let insert_hint_ws_id = self
             .insert_hint
@@ -1251,6 +1576,19 @@ impl<W: LayoutElement> Monitor<W> {
 
         self.base_options = base_options;
         self.options = options;
+
+        self.update_pinned_config();
+    }
+
+    fn update_pinned_config(&mut self) {
+        let scale = self.scale.fractional_scale();
+        self.pinned_options = Rc::new(Options::clone(&self.options).adjusted_for_scale(scale));
+        self.pinned.update_config(
+            self.view_size,
+            self.working_area,
+            scale,
+            self.pinned_options.clone(),
+        );
     }
 
     pub fn update_layout_config(&mut self, layout_config: Option<niri_config::LayoutPart>) -> bool {
@@ -1269,6 +1607,7 @@ impl<W: LayoutElement> Monitor<W> {
             ws.update_shaders();
         }
 
+        self.pinned.update_shaders();
         self.insert_hint_element.update_shaders();
     }
 
@@ -1279,6 +1618,14 @@ impl<W: LayoutElement> Monitor<W> {
 
         for ws in &mut self.workspaces {
             ws.update_output_size();
+        }
+
+        self.update_pinned_config();
+
+        let transform = self.output.current_transform();
+        for tile in self.pinned.tiles() {
+            tile.window()
+                .set_preferred_scale_transform(self.scale, transform);
         }
     }
 
@@ -1628,6 +1975,11 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn window_under(&self, pos_within_output: Point<f64, Logical>) -> Option<(&W, HitType)> {
+        // Pinned windows are above everything else and aren't affected by the overview zoom.
+        if let Some(rv) = self.pinned_window_under(pos_within_output) {
+            return Some(rv);
+        }
+
         let (ws, geo) = self.workspace_under(pos_within_output)?;
 
         if self.overview_progress.is_some() {
@@ -1644,6 +1996,10 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn resize_edges_under(&self, pos_within_output: Point<f64, Logical>) -> Option<ResizeEdge> {
+        if let Some(rv) = self.pinned_resize_edges_under(pos_within_output) {
+            return rv;
+        }
+
         if self.overview_progress.is_some() {
             return None;
         }
@@ -2303,6 +2659,31 @@ impl<W: LayoutElement> Monitor<W> {
         let options =
             Options::clone(&self.base_options).with_merged_layout(self.layout_config.as_ref());
         assert_eq!(&*self.options, &options);
+
+        let pinned_options =
+            Options::clone(&options).adjusted_for_scale(self.scale.fractional_scale());
+        assert_eq!(&*self.pinned_options, &pinned_options);
+        assert!(Rc::ptr_eq(&self.pinned_options, self.pinned.options()));
+        assert_eq!(self.view_size, self.pinned.view_size());
+        assert_eq!(self.working_area, self.pinned.working_area());
+        assert_eq!(&self.clock, self.pinned.clock());
+        self.pinned.verify_invariants();
+        if self.pinned.is_empty() {
+            assert!(
+                !self.pinned_is_active,
+                "pinned cannot be active when it has no windows"
+            );
+        }
+        for tile in self.pinned.tiles() {
+            assert_eq!(tile.interactive_move_offset, Point::from((0., 0.)));
+            assert!(
+                !self
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.has_window(tile.window().id())),
+                "pinned windows cannot also be in workspaces"
+            );
+        }
 
         assert!(
             !self.workspaces.is_empty(),

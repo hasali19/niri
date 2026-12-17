@@ -1844,20 +1844,10 @@ impl<W: LayoutElement> Workspace<W> {
                 let pos_within_tile = pos - tile_pos;
 
                 if tile.hit(pos_within_tile).is_some() {
-                    let size = tile.tile_size().to_f64();
-
-                    let mut edges = ResizeEdge::empty();
-                    if pos_within_tile.x < size.w / 3. {
-                        edges |= ResizeEdge::LEFT;
-                    } else if 2. * size.w / 3. < pos_within_tile.x {
-                        edges |= ResizeEdge::RIGHT;
-                    }
-                    if pos_within_tile.y < size.h / 3. {
-                        edges |= ResizeEdge::TOP;
-                    } else if 2. * size.h / 3. < pos_within_tile.y {
-                        edges |= ResizeEdge::BOTTOM;
-                    }
-                    return Some(edges);
+                    return Some(resize_edges_for_pos_in_tile(
+                        tile.tile_size(),
+                        pos_within_tile,
+                    ));
                 }
 
                 None
@@ -2130,6 +2120,25 @@ impl<W: LayoutElement> Workspace<W> {
 
 /// Color of the translucent placeholder left in the slot of a workspace being dragged.
 const PLACEHOLDER_COLOR: [f32; 4] = [0.15, 0.15, 0.15, 0.3];
+
+/// Computes the resize edges for a pointer position within a tile.
+pub(super) fn resize_edges_for_pos_in_tile(
+    size: Size<f64, Logical>,
+    pos_within_tile: Point<f64, Logical>,
+) -> ResizeEdge {
+    let mut edges = ResizeEdge::empty();
+    if pos_within_tile.x < size.w / 3. {
+        edges |= ResizeEdge::LEFT;
+    } else if 2. * size.w / 3. < pos_within_tile.x {
+        edges |= ResizeEdge::RIGHT;
+    }
+    if pos_within_tile.y < size.h / 3. {
+        edges |= ResizeEdge::TOP;
+    } else if 2. * size.h / 3. < pos_within_tile.y {
+        edges |= ResizeEdge::BOTTOM;
+    }
+    edges
+}
 
 pub(super) fn compute_working_area(output: &Output) -> Rectangle<f64, Logical> {
     layer_map_for_output(output).non_exclusive_zone().to_f64()

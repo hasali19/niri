@@ -62,6 +62,12 @@ pub struct Tile<W: LayoutElement> {
     /// Whether the tile should float upon unfullscreening.
     pub(super) restore_to_floating: bool,
 
+    /// Whether the tile was pinned before all outputs were disconnected.
+    ///
+    /// Without outputs there's no pinned layer, so pinned tiles are temporarily stored as floating
+    /// windows in a workspace, and pinned again once an output is connected.
+    pub(super) restore_to_pinned: bool,
+
     /// The size that the window should assume when going floating.
     ///
     /// This is generally the last size the window had when it was floating. It can be unknown if
@@ -201,6 +207,7 @@ impl<W: LayoutElement> Tile<W> {
             sizing_mode,
             fullscreen_backdrop: SolidColorBuffer::new((0., 0.), fullscreen_backdrop_color),
             restore_to_floating: false,
+            restore_to_pinned: false,
             floating_window_size: None,
             floating_pos: None,
             floating_preset_width_idx: None,

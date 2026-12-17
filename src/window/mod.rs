@@ -70,6 +70,9 @@ pub struct ResolvedWindowRules {
     /// Whether the window should open floating.
     pub open_floating: Option<bool>,
 
+    /// Whether the window should open pinned above all workspaces.
+    pub open_pinned: Option<bool>,
+
     /// Whether the window should open focused.
     pub open_focused: Option<bool>,
 
@@ -265,6 +268,10 @@ impl ResolvedWindowRules {
                     resolved.open_floating = Some(x);
                 }
 
+                if let Some(x) = rule.open_pinned {
+                    resolved.open_pinned = Some(x);
+                }
+
                 if let Some(x) = rule.open_focused {
                     resolved.open_focused = Some(x);
                 }
@@ -387,7 +394,16 @@ impl ResolvedWindowRules {
         (min_size, max_size)
     }
 
+    pub fn compute_open_pinned(&self) -> bool {
+        self.open_pinned == Some(true)
+    }
+
     pub fn compute_open_floating(&self, toplevel: &ToplevelSurface) -> bool {
+        // Pinned windows are always floating.
+        if self.compute_open_pinned() {
+            return true;
+        }
+
         if let Some(res) = self.open_floating {
             return res;
         }

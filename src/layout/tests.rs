@@ -17,6 +17,7 @@ use super::*;
 
 mod animations;
 mod fullscreen;
+mod pinned;
 
 impl<W: LayoutElement> Default for Layout<W> {
     fn default() -> Self {
@@ -55,6 +56,8 @@ struct TestWindowParams {
     #[proptest(strategy = "arbitrary_parent_id()")]
     parent_id: Option<usize>,
     is_floating: bool,
+    #[proptest(strategy = "prop::bool::weighted(0.1)")]
+    is_pinned: bool,
     #[proptest(strategy = "arbitrary_bbox()")]
     bbox: Rectangle<i32, Logical>,
     #[proptest(strategy = "arbitrary_min_max_size()")]
@@ -69,6 +72,7 @@ impl TestWindowParams {
             id,
             parent_id: None,
             is_floating: false,
+            is_pinned: false,
             bbox: Rectangle::from_size(Size::from((100, 200))),
             min_max_size: Default::default(),
             rules: None,
@@ -662,6 +666,15 @@ enum Op {
         id: Option<usize>,
         floating: bool,
     },
+    ToggleWindowPinned {
+        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+        id: Option<usize>,
+    },
+    SetWindowPinned {
+        #[proptest(strategy = "proptest::option::of(1..=5usize)")]
+        id: Option<usize>,
+        pinned: bool,
+    },
     FocusFloating,
     FocusTiling,
     SwitchFocusFloatingTiling,
@@ -965,6 +978,7 @@ impl Op {
                 }
 
                 let is_floating = params.is_floating;
+                let is_pinned = params.is_pinned;
                 let width = layout
                     .active_workspace()
                     .and_then(|ws| ws.resolve_default_width(None, false));
@@ -977,6 +991,7 @@ impl Op {
                     None,
                     false,
                     is_floating,
+                    is_pinned,
                     ActivateWindow::default(),
                 );
             }
@@ -984,7 +999,11 @@ impl Op {
                 mut params,
                 next_to_id,
             } => {
-                let mut found_next_to = false;
+                if layout.has_window(&params.id) {
+                    return;
+                }
+
+                let mut found_next_to = layout.is_window_pinned(&next_to_id);
 
                 if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
                     let win_id = move_.tile.window().0.id;
@@ -1044,6 +1063,7 @@ impl Op {
                 }
 
                 let is_floating = params.is_floating;
+                let is_pinned = params.is_pinned;
                 let win = TestWindow::new(params);
                 layout.add_window(
                     win,
@@ -1052,6 +1072,7 @@ impl Op {
                     None,
                     false,
                     is_floating,
+                    is_pinned,
                     ActivateWindow::default(),
                 );
             }
@@ -1059,6 +1080,10 @@ impl Op {
                 mut params,
                 ws_name,
             } => {
+                if layout.has_window(&params.id) {
+                    return;
+                }
+
                 let ws_name = format!("ws{ws_name}");
                 let mut ws_id = None;
 
@@ -1118,6 +1143,7 @@ impl Op {
                 }
 
                 let is_floating = params.is_floating;
+                let is_pinned = params.is_pinned;
                 let width = layout
                     .workspaces()
                     .find_map(|(_, _, ws)| (ws.id() == ws_id).then_some(ws))
@@ -1131,6 +1157,7 @@ impl Op {
                     None,
                     false,
                     is_floating,
+                    is_pinned,
                     ActivateWindow::default(),
                 );
             }
@@ -1454,6 +1481,14 @@ impl Op {
             Op::SetWindowFloating { id, floating } => {
                 let id = id.filter(|id| layout.has_window(id));
                 layout.set_window_floating(id.as_ref(), floating);
+            }
+            Op::ToggleWindowPinned { id } => {
+                let id = id.filter(|id| layout.has_window(id));
+                layout.toggle_window_pinned(id.as_ref());
+            }
+            Op::SetWindowPinned { id, pinned } => {
+                let id = id.filter(|id| layout.has_window(id));
+                layout.set_window_pinned(id.as_ref(), pinned);
             }
             Op::FocusFloating => {
                 layout.focus_floating();
